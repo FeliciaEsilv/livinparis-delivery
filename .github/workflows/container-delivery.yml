@@ -1,0 +1,181 @@
+name: Container delivery
+
+on:
+  pull_request:
+  push:
+    branches:
+      - coursework
+    # Les commits qui ne changent que des preuves (evidence/) ne publient pas d'image.
+    paths:
+      - .github/workflows/container-delivery.yml
+      - .dockerignore
+      - Dockerfile
+      - compose.yaml
+      - versions.env
+      - db/**
+      - nginx/**
+      - scripts/**
+      - src/**
+      - tests/**
+  workflow_dispatch:
+
+# Lecture seule par défaut ; packages:write n'est accordé qu'au job de publication.
+permissions:
+  contents: read
+
+concurrency:
+  group: container-delivery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  validate:
+    name: Valider le source et les définitions
+    runs-on: ubuntu-latest
+    steps:
+      - name: Récupérer le source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Syntaxe des scripts et politique des définitions
+        run: |
+          set -Eeuo pipefail
+          for f in scripts/*.sh; do bash -n "$f"; done
+          bash scripts/validate-definitions.sh
+          # Preuve que le validateur rejette une exigence violée :
+          bash scripts/test-validate-definitions.sh
+          # compose.yaml doit rester valide (fichier secret factice : jamais de vrai secret en CI)
+          mkdir -p secrets && : > secrets/db_password
+          docker compose --env-file .env.example -p docker-delivery config --quiet
+
+      - name: Tests unitaires .NET (dans le SDK épinglé)
+        run: |
+          set -Eeuo pipefail
+          . scripts/course-env.sh
+          docker run --rm -v "$PWD":/src -w /src "$DOTNET_SDK_IMAGE" \
+            dotnet test tests/LivinParis.Tests/LivinParis.Tests.csproj --nologo --verbosity minimal
+
+  build-publish:
+    name: Construire et publier UN candidat
+    needs: validate
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      image_ref: ${{ steps.meta.outputs.image }}@${{ steps.build.outputs.digest }}
+      image_digest: ${{ steps.build.outputs.digest }}
+    steps:
+      - name: Récupérer le source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Calculer le nom d'image et lire les versions épinglées
+        id: meta
+        run: |
+          set -Eeuo pipefail
+          . scripts/course-env.sh
+          {
+            echo "image=ghcr.io/${GITHUB_REPOSITORY,,}/delivery-api"
+            echo "sdk=$DOTNET_SDK_IMAGE"
+            echo "runtime=$DOTNET_RUNTIME_IMAGE"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Connexion à GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Construire et pousser le candidat (étiquette = SHA Git complet)
+        id: build
+        uses: docker/build-push-action@5cd11c3a4ced054e52742c5fd54dca954e0edd85
+        with:
+          context: .
+          push: true
+          provenance: false
+          tags: ${{ steps.meta.outputs.image }}:${{ github.sha }}
+          build-args: |
+            DOTNET_SDK_IMAGE=${{ steps.meta.outputs.sdk }}
+            DOTNET_RUNTIME_IMAGE=${{ steps.meta.outputs.runtime }}
+            APP_VERSION=0.6.0
+            GIT_SHA=${{ github.sha }}
+            SOURCE_URL=${{ github.server_url }}/${{ github.repository }}
+
+  supply-chain:
+    name: SBOM, scan et manifeste du candidat
+    needs: build-publish
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: read
+    env:
+      IMAGE_REF: ${{ needs.build-publish.outputs.image_ref }}
+      GIT_SHA: ${{ github.sha }}
+      RUN_ID: ${{ github.run_id }}
+    steps:
+      - name: Récupérer le source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Connexion à GHCR
+        uses: docker/login-action@9780b0c442fbb1117ed29e0efdff1e18412f7567
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: SBOM et scan du digest exact (sans socket Docker)
+        run: |
+          set -Eeuo pipefail
+          . scripts/course-env.sh
+          mkdir -p release scan
+          docker pull "$IMAGE_REF"
+          docker image save --output scan/api.tar "$IMAGE_REF"
+          test -s scan/api.tar
+          docker run --rm -v "$PWD/scan:/scan:ro" "$TRIVY_IMAGE" image --input /scan/api.tar \
+            --format cyclonedx > release/sbom.cdx.json
+          docker run --rm -v "$PWD/scan:/scan:ro" "$TRIVY_IMAGE" image --input /scan/api.tar \
+            --scanners vuln --severity HIGH,CRITICAL --ignore-unfixed --format json > release/vulnerabilities.json
+          rm -rf scan
+          python3 -m json.tool release/sbom.cdx.json > /dev/null
+          python3 -m json.tool release/vulnerabilities.json > /dev/null
+          findings="$(python3 -c "import json; d=json.load(open('release/vulnerabilities.json')); print(sum(len(r.get('Vulnerabilities') or []) for r in d.get('Results', [])))")"
+          if [ "$findings" -eq 0 ]; then policy=NO_FIXED_HIGH_CRITICAL_FOUND; else policy=REVIEW_REQUIRED; fi
+          {
+            echo "image=$IMAGE_REF"
+            echo "git_sha=$GIT_SHA"
+            echo "run_id=$RUN_ID"
+            echo "scan_filter=HIGH,CRITICAL,fixed-only"
+            echo "scan_findings=$findings"
+            echo "scan_policy=$policy"
+          } > release/release.env
+          (cd release && sha256sum release.env sbom.cdx.json vulnerabilities.json > artifact-checksums.sha256)
+
+      - name: Publier l'artefact de release
+        uses: actions/upload-artifact@b4b15b8c7c6ac21ea08fcf65892d2ee8f75cf882
+        with:
+          name: release
+          path: release/
+          if-no-files-found: error
+          retention-days: 30
+
+  release-candidate:
+    name: Candidat prêt pour relecture humaine
+    needs: [build-publish, supply-chain]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - name: Résumé (aucun déploiement depuis la CI)
+        env:
+          IMAGE_REF: ${{ needs.build-publish.outputs.image_ref }}
+        run: |
+          set -Eeuo pipefail
+          echo "Candidat construit pour le SHA ${GITHUB_SHA}"
+          echo "Digest immuable : ${IMAGE_REF}"
+          echo "Étape suivante : télécharger l'artefact 'release', faire approuver CE digest, puis scripts/deploy.sh sur l'hôte."

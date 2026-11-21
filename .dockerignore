@@ -1,0 +1,19 @@
+# Le contexte de build ne doit contenir ni secrets, ni preuves, ni état de déploiement.
+.git
+.github
+.env
+.env.*
+secrets/
+evidence/
+backups/
+deploy/
+docs/
+db/
+nginx/
+scripts/
+tests/
+**/bin/
+**/obj/
+**/TestResults/
+*.md
+*.log

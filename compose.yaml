@@ -1,0 +1,127 @@
+name: docker-delivery
+
+# Pile complète : proxy (seul publié, loopback) -> API C# -> PostgreSQL (réseau interne).
+# Démarrage : voir README.md (bootstrap, puis "set -a; . ./release.env; set +a; docker compose up -d --wait").
+
+services:
+  postgres:
+    image: postgres:15-alpine@sha256:f7d23353e1b15400d22ebe31189f4d314b87a4c129cc400c8c2d8d4ca127bf81
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-delivery}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+    volumes:
+      # Exécutés UNE SEULE FOIS, au premier démarrage d'un volume vide, dans l'ordre alphabétique.
+      - ./db/init/001-schema.sql:/docker-entrypoint-initdb.d/001-schema.sql:ro
+      - ./db/init/002-demo-data.sql:/docker-entrypoint-initdb.d/002-demo-data.sql:ro
+      - pg-data:/var/lib/postgresql/data
+    secrets:
+      - postgres_password
+    networks:
+      - data
+    healthcheck:
+      # -h 127.0.0.1 : pendant l'initialisation, le serveur temporaire n'écoute que sur socket Unix,
+      # donc la sonde TCP n'annonce "prêt" qu'une fois l'initialisation terminée.
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U \"$$POSTGRES_USER\" -d \"$$POSTGRES_DB\""]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+    mem_limit: 512m
+    cpus: 1.0
+    pids_limit: 200
+    # --- SÉCURITÉ (TD5) ---
+    # Exception documentée : PostgreSQL démarre en root pour fixer les droits du volume puis
+    # abaisse ses privilèges ; d'où les 5 capacités ré-ajoutées après "drop ALL".
+    cap_drop:
+      - ALL
+    cap_add:
+      - CHOWN
+      - DAC_OVERRIDE
+      - FOWNER
+      - SETGID
+      - SETUID
+    security_opt:
+      - no-new-privileges:true
+
+  delivery-api:
+    image: "${DELIVERY_API_IMAGE:?Set DELIVERY_API_IMAGE (voir release.env)}"
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        APP_VERSION: ${APP_VERSION:-0.0.0-dev}
+        GIT_SHA: ${GIT_SHA:-local}
+    environment:
+      APP_ENVIRONMENT: ${APP_ENVIRONMENT:-course-lab}
+      DATABASE_HOST: postgres
+      DATABASE_PORT: "5432"
+      POSTGRES_DB: ${POSTGRES_DB:-delivery}
+      POSTGRES_USER: ${POSTGRES_USER:-postgres}
+      POSTGRES_PASSWORD_FILE: /run/secrets/postgres_password
+      HOME: /tmp
+    networks:
+      - edge
+      - data
+    depends_on:
+      postgres:
+        condition: service_healthy
+    secrets:
+      - postgres_password
+    mem_limit: 256m
+    cpus: 0.5
+    pids_limit: 100
+    # --- SÉCURITÉ (TD5) ---
+    user: "10001:10001"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,nodev,size=16m
+
+  proxy:
+    image: nginxinc/nginx-unprivileged:1.29-alpine@sha256:8059701048a6cc7d64e8ab2812a44be70161bfa9ecfc01d69e95b8ff2a648705
+    ports:
+      - "127.0.0.1:${COURSE_HTTP_PORT:-8080}:8080"
+    volumes:
+      - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
+    networks:
+      - edge
+    depends_on:
+      delivery-api:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 6
+      start_period: 5s
+    mem_limit: 64m
+    cpus: 0.25
+    pids_limit: 50
+    # --- SÉCURITÉ (TD5) ---
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp
+      - /var/run:mode=0777
+      - /var/cache/nginx:mode=0777
+
+networks:
+  edge:
+  data:
+    internal: true   # aucun accès sortant ni publication possible depuis ce réseau
+
+volumes:
+  pg-data:
+    external: true
+    name: pg-data-livin   # créé par scripts/bootstrap.sh ; jamais supprimé par les scripts
+
+secrets:
+  postgres_password:
+    file: ./secrets/db_password
