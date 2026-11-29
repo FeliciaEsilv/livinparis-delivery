@@ -8,7 +8,7 @@ public static class HealthEndpoints
     public static void Map(WebApplication app)
     {
         app.MapGet("/healthz", Health);
-        app.MapGet("/readyz", () => Results.StatusCode(503));
+        app.MapGet("/readyz", Ready);
         app.MapGet("/version", Version);
     }
 
